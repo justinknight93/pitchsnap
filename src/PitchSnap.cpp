@@ -177,6 +177,8 @@ public:
         tauMin_  = mpc::clamp((int)std::floor(fsDet_ / kMaxHz), 2, 64);
         tauMax_  = mpc::clamp((int)std::ceil(fsDet_ / kMinHz), tauMin_ + 4, kDetBufSize - kYinWindow - 2);
         hopSec_  = (float)kHop / fsDet_;
+        centerCoef_ = 1.0f - std::exp(-hopSec_ / 0.120f);   // 120 ms note-centre average
+        fadeCoef_   = 1.0f - std::exp(-hopSec_ / 0.050f);   // 50 ms threshold fade
 
         tMin_    = (float)sr_ / kMaxHz;
         tMax_    = (float)sr_ / kMinHz;
@@ -190,6 +192,7 @@ public:
         inL_.assign(n, 0.0f);  inR_.assign(n, 0.0f);
         accL_.assign(n, 0.0f); accR_.assign(n, 0.0f);
         lpBuf_.assign(n, 0.0f);
+        wsum_.assign(n, 0.0f);
 
         const mpc::dsp::BiquadCoeffs lp = mpc::dsp::BiquadCoeffs::lowpass(sr_, 1200.0f, 0.7071f);
         lp1_.setCoeffs(lp);
@@ -210,17 +213,20 @@ public:
         std::fill(accL_.begin(), accL_.end(), 0.0f);
         std::fill(accR_.begin(), accR_.end(), 0.0f);
         std::fill(lpBuf_.begin(), lpBuf_.end(), 0.0f);
+        std::fill(wsum_.begin(), wsum_.end(), 0.0f);
         voiced_ = false;
         std::memset(detBuf_, 0, sizeof(detBuf_));
+        for (double& d : dsum_) d = 0.0;
         lp1_.reset(); lp2_.reset();
 
         t_ = 0;
         detPos_ = 0; decCount_ = 0; hopCount_ = 0;
         sumSq_ = 0.0f; levelCount_ = 0;
-        gateOpen_ = false; hang_ = 0; tuning_ = false;
+        gateOpen_ = false; hang_ = 0; tuning_ = false; haveLast_ = false; pendCount_ = 0; tuneAmt_ = 0.0f; pCenter_ = 0.0f;
         period_ = (float)sr_ / 150.0f;
-        nextOut_ = 0.0;
-        inMark_ = -(double)latency_;
+        nPrev_ = 0.0;
+        nCur_  = (double)period_;
+        mCur_  = nCur_ - std::round((double)latency_ + 0.6 * (double)period_);
         corr_ = 0.0f; ratio_ = 1.0f;
         curNote_ = -1;
         dryPow_ = wetPow_ = 0.0f; makeup_ = 1.0f;
@@ -264,34 +270,32 @@ public:
             if (++decCount_ >= decim_)
             {
                 decCount_ = 0;
-                detBuf_[detPos_] = y;
-                detPos_ = (detPos_ + 1) & (kDetBufSize - 1);
+                pushDetector(y);
                 if (++hopCount_ >= kHop) { hopCount_ = 0; analyze(); }
             }
 
             // ---- PSOLA: lay down every grain whose start is now due -------
-            for (int guard = 0; guard < 8; ++guard)
+            // Grain k spans from the previous grain's centre to the next one's
+            // (classic asymmetric PSOLA windows), so neighbouring windows always
+            // sum to 1: no gaps or dips, whatever the period does.
+            for (int guard = 0; guard < 8 && (double)t_ >= nPrev_; ++guard)
             {
-                const float tin  = period_;
-                const float f    = formantRatio_;
-                const float tout = tin / ratio_;
-                // Formant up: shorter grains (L = tin/f). Formant down: grains keep
-                // L = tin and read a shorter stretch of input, so reads never go more
-                // than one period past the mark and the overlap stays two grains.
-                const float L    = f > 1.0f ? tin / f : tin;
-                if (nextOut_ - (double)L > (double)t_) break;
-                // Overlap-add gain: Hann grains of half-length L spaced tout sum to
-                // ~L/tout. Normalise when they overlap more; when they leave gaps
-                // (formant up) make up level with a power-style sqrt correction.
-                const float ov = L / tout;
-                const float g  = ov >= 1.0f ? 1.0f / ov : 1.0f / std::sqrt(ov);
-                placeGrain(nextOut_, tin, f, L, g);
-                nextOut_ += (double)tout;
+                anchorCurrent();
+                double nNext, mNext;
+                chooseNextMark(period_, nNext, mNext);
+                placeGrain(nPrev_, nCur_, nNext, mCur_, formantRatio_);
+                nPrev_ = nCur_;
+                nCur_ = nNext;
+                mCur_ = mNext;
             }
 
             // ---- emit ---------------------------------------------------
-            float wetL = accL_[(size_t)w], wetR = accR_[(size_t)w];
-            accL_[(size_t)w] = 0.0f; accR_[(size_t)w] = 0.0f;
+            // Normalise by the summed window weight so the overlap-add has unity
+            // gain however the grains are spaced (floor avoids boosting gaps).
+            const float ws = wsum_[(size_t)w];
+            const float norm = 1.0f / (ws > 0.25f ? ws : 0.25f);
+            float wetL = accL_[(size_t)w] * norm, wetR = accR_[(size_t)w] * norm;
+            accL_[(size_t)w] = 0.0f; accR_[(size_t)w] = 0.0f; wsum_[(size_t)w] = 0.0f;
             const int64_t d = (t_ - latency_) & mask_;
             const float dryL = inL_[(size_t)d], dryR = inR_[(size_t)d];
             wetL = (std::isfinite(wetL) ? wetL : 0.0f);
@@ -359,7 +363,12 @@ private:
         mixTarget_ = get(kMix) * 0.01f;
         scale_     = mpc::clamp(getInt(kScale), 0, kNumScales - 1);
         key_       = mpc::clamp(getInt(kKey), 0, 11);
+#if defined(PITCHSNAP_NO_FORMANT) && PITCHSNAP_NO_FORMANT
+        // Debug build: formant shifting disabled (grains are never resampled).
+        formantTarget_ = 1.0f;
+#else
         formantTarget_ = std::pow(2.0f, get(kFormant) / 12.0f);
+#endif
         tuneThresh_    = mpc::clamp(get(kThreshold) * 0.01f, 0.0f, 1.0f);
         const float s  = mpc::clamp(get(kSpeed) * 0.01f, 0.0f, 1.0f);
         // 100 % -> instant; 0 % -> ~400 ms glide. Squared for finer control near the top.
@@ -368,25 +377,39 @@ private:
     }
 
     // ---- pitch analysis: YIN on the decimated detector buffer --------------
+    // YIN difference function, kept up to date one decimated sample at a time:
+    //   dsum_[tau] = sum over the last kYinWindow samples i of (x[i] - x[i-tau])^2
+    // Adding the newest term and removing the one that left the window costs
+    // 2 * tauMax operations per detector sample, spread evenly over every block.
+    // (Computing it from scratch once per hop cost ~25k operations in a single
+    // sample, which made some blocks several times heavier than others.)
+    // The ring is mirrored (each sample written twice) so reads need no masking.
+    void pushDetector(float y)
+    {
+        detBuf_[detPos_] = y;
+        detBuf_[detPos_ + kDetBufSize] = y;
+        const float* nw = &detBuf_[detPos_ + kDetBufSize];          // newest sample
+        const float* od = nw - kYinWindow;                           // sample leaving the window
+        const float xn = nw[0], xo = od[0];
+        for (int tau = 1; tau <= tauMax_; ++tau)
+        {
+            const float a = xn - nw[-tau];
+            const float b = xo - od[-tau];
+            dsum_[tau] += (double)(a * a - b * b);
+        }
+        detPos_ = (detPos_ + 1) & (kDetBufSize - 1);
+    }
+
     void analyze()
     {
-        const int W = kYinWindow;
-        const int N = W + tauMax_ + 1;
-        // Unroll the ring into a linear scratch buffer (oldest first).
-        int start = (detPos_ - N) & (kDetBufSize - 1);
-        for (int j = 0; j < N; ++j) scratch_[j] = detBuf_[(start + j) & (kDetBufSize - 1)];
-
-        // Difference function and cumulative mean normalised difference.
-        float running = 0.0f;
+        // Cumulative mean normalised difference.
+        double running = 0.0;
         cmnd_[0] = 1.0f;
         for (int tau = 1; tau <= tauMax_; ++tau)
         {
-            float sum = 0.0f;
-            const float* a = scratch_;
-            const float* b = scratch_ + tau;
-            for (int j = 0; j < W; ++j) { const float df = a[j] - b[j]; sum += df * df; }
-            running += sum;
-            cmnd_[tau] = running > 1.0e-12f ? sum * (float)tau / running : 1.0f;
+            const double d = dsum_[tau] > 0.0 ? dsum_[tau] : 0.0;
+            running += d;
+            cmnd_[tau] = running > 1.0e-12 ? (float)(d * (double)tau / running) : 1.0f;
         }
 
         // First dip below the threshold, then walk down to its local minimum.
@@ -399,6 +422,23 @@ private:
                 best = tau;
                 break;
             }
+        }
+
+        // Harmonic check. When a formant boosts the 2nd or 3rd harmonic, YIN's
+        // first dip can be at 1/2 or 1/3 of the true period. The true period then
+        // shows a much deeper dip at 2x or 3x; if so, take it. (For a correct
+        // period the dips at its multiples are about as deep, so it stays.)
+        if (best > 0)
+        {
+            int pick = best;
+            float pv = cmnd_[best];
+            for (int k = 2; k <= 3; ++k)
+            {
+                if (k * best + 2 >= tauMax_) break;
+                const int c = localMin(k * best);
+                if (cmnd_[c] < 0.5f * cmnd_[best] && cmnd_[best] - cmnd_[c] > 0.05f && cmnd_[c] < pv) { pick = c; pv = cmnd_[c]; }
+            }
+            best = pick;
         }
 
         // Level gate (with 3 dB hysteresis) from the full-rate mono signal.
@@ -418,22 +458,36 @@ private:
             const float y0 = cmnd_[best - 1], y1 = cmnd_[best], y2 = cmnd_[best + 1];
             const float den = y0 - 2.0f * y1 + y2;
             if (std::fabs(den) > 1.0e-9f) tauF += mpc::clamp(0.5f * (y0 - y2) / den, -0.5f, 0.5f);
-            const float period = mpc::clamp(tauF * (float)decim_, tMin_, tMax_);
+            const float period = refinePeriod(mpc::clamp(tauF * (float)decim_, tMin_, tMax_));
             const float midi = 69.0f + 12.0f * std::log2((float)sr_ / period / 440.0f);
 
-            // Reject single-hop octave jumps against a 3-point median.
-            pushHist(midi);
-            const float med = median3();
-            if (histN_ < 3 || std::fabs(midi - med) < 5.0f)
+            // Harmonic errors (YIN briefly locking onto 2x, 3x or 1/2 the true
+            // period, common in note attacks and reverb) would retune the note by
+            // octaves for a few milliseconds. A jump of more than 4 semitones is
+            // only accepted once 3 consecutive hops (~13 ms) agree on it; until
+            // then the previous period is kept.
+            voicedNow = true;
+            bool accept = true;
+            if (haveLast_ && std::fabs(midi - lastMidi_) > 4.0f)
+            {
+                if (pendCount_ > 0 && std::fabs(midi - pendMidi_) < 1.0f) ++pendCount_;
+                else { pendMidi_ = midi; pendCount_ = 1; }
+                accept = pendCount_ >= 3;
+            }
+            if (accept)
             {
                 period_ = period;
-                voicedNow = true;
+                lastMidi_ = midi;
+                haveLast_ = true;
+                pendCount_ = 0;
+                pushHist(midi);
             }
         }
 
         if (voicedNow) hang_ = kHangHops;
         else if (hang_ > 0) --hang_;
         const bool voiced = voicedNow || hang_ > 0;
+        if (!voiced) { haveLast_ = false; pendCount_ = 0; }
         voiced_ = voiced;
 
         float target = 0.0f;
@@ -442,15 +496,32 @@ private:
         {
             const float p = 69.0f + 12.0f * std::log2((float)sr_ / period_ / 440.0f);
             const float noteRef = histN_ >= 3 ? median3() : p;
-            float offness = 0.0f;
-            const int note = chooseNote(noteRef, offness);
-            // Threshold: leave notes that are already close enough alone.
-            // Once a note is being corrected it stays corrected until it comes
-            // back inside the threshold by a small margin (no flicker at the edge).
+            float halfGap = 0.5f;
+            const int prevNote = curNote_;
+            const int note = chooseNote(noteRef, halfGap);
+            const bool onset = prevNote < 0;
+
+            // Threshold decision is made on the note's CENTRE pitch (a ~120 ms
+            // average), not the instantaneous pitch. Deciding on the raw pitch
+            // made vibrato cross the threshold twice per cycle, switching the
+            // correction on and off (an audible 10 Hz warble). The centre is
+            // restarted whenever the target note changes.
+            if (onset || note != prevNote) pCenter_ = noteRef;
+            else pCenter_ += centerCoef_ * (noteRef - pCenter_);
+            const float offness = mpc::clamp(std::fabs(pCenter_ - (float)note) / halfGap, 0.0f, 1.0f);
+
+            // Hysteresis so a centre sitting right on the threshold doesn't flicker.
             if (tuning_) tuning_ = offness > tuneThresh_ - kThreshHyst;
             else         tuning_ = offness > tuneThresh_;
             if (tuneThresh_ >= 1.0f) tuning_ = false;   // 100 % tunes nothing
-            target = tuning_ ? (float)note - p : 0.0f;
+
+            // Engage/release the correction with a short fade instead of a step.
+            // At a note onset it starts in its final state (no fade-in on attack).
+            const float want = tuning_ ? 1.0f : 0.0f;
+            if (onset) tuneAmt_ = want;
+            else       tuneAmt_ += fadeCoef_ * (want - tuneAmt_);
+
+            target = tuneAmt_ * ((float)note - p);
             coef = speedCoef_;
         }
         else
@@ -458,6 +529,7 @@ private:
             curNote_ = -1;
             histN_ = 0;
             tuning_ = false;
+            tuneAmt_ = 0.0f;
         }
         corr_ += coef * (target - corr_);
         ratio_ = std::pow(2.0f, corr_ / 12.0f);
@@ -465,9 +537,56 @@ private:
         formantRatio_ += 0.3f * (formantTarget_ - formantRatio_);
     }
 
-    // Returns the target note and, in `offness`, how far p is from it: 0 = on the
-    // note, 1 = exactly midway to the neighbouring in-key note (works for any scale).
-    int chooseNote(float p, float& offness)
+    // Returns the target note and, in `halfGap`, half the distance (semitones)
+    // between the in-key notes either side of p: the "100 % out of tune" distance.
+    int localMin(int tau) const
+    {
+        int b = tau;
+        for (int k = std::max(1, tau - 2); k <= std::min(tauMax_ - 1, tau + 2); ++k)
+            if (cmnd_[k] < cmnd_[b]) b = k;
+        return std::max(1, std::min(b, tauMax_ - 1));
+    }
+
+    // Refine the decimated YIN period at the full sample rate: evaluate the
+    // difference function of the lowpassed full-rate signal at the lags around
+    // the coarse estimate and interpolate the minimum. The decimated detector is
+    // only accurate to a fraction of a sample at 44.1 kHz: several cents near 1 kHz.
+    float refinePeriod(float coarse)
+    {
+        // Only needed for short periods (above ~440 Hz); for lower notes the
+        // decimated estimate is already accurate to well under a cent and the
+        // full-rate search is more easily fooled by reverb.
+        if (coarse > 100.0f * (float)(sr_ / 44100.0)) return coarse;
+        const int c = (int)std::lround(coarse);
+        const int r = decim_ + 1;
+        const int W = mpc::clamp((int)(2.0f * coarse), 128, 512);
+        const int64_t end = t_;                          // newest sample written
+        float dv[2 * 17 + 1];
+        const int lo = std::max(2, c - r), hi = std::min((int)tMax_ + r, c + r);
+        if (hi - lo + 1 > (int)(sizeof(dv) / sizeof(dv[0])) || hi <= lo + 1) return coarse;
+        for (int L = lo; L <= hi; ++L)
+        {
+            float sum = 0.0f;
+            for (int k = 0; k < W; ++k)
+            {
+                const float a = lpBuf_[(size_t)((end - k) & mask_)];
+                const float b = lpBuf_[(size_t)((end - k - L) & mask_)];
+                const float d = a - b;
+                sum += d * d;
+            }
+            dv[L - lo] = sum;
+        }
+        int bi = 0;
+        for (int i = 1; i <= hi - lo; ++i) if (dv[i] < dv[bi]) bi = i;
+        if (bi == 0 || bi == hi - lo) return coarse;     // minimum at the edge: keep coarse
+        const float y0 = dv[bi - 1], y1 = dv[bi], y2 = dv[bi + 1];
+        const float den = y0 - 2.0f * y1 + y2;
+        float off = 0.0f;
+        if (den > 1.0e-12f) off = mpc::clamp(0.5f * (y0 - y2) / den, -0.5f, 0.5f);
+        return mpc::clamp((float)(lo + bi) + off, tMin_, tMax_);
+    }
+
+    int chooseNote(float p, float& halfGap)
     {
         const uint16_t bits = kScales[scale_].bits;
         const int base = (int)std::floor(p);
@@ -487,8 +606,7 @@ private:
         int lo = base, hi = base + 1;
         while (lo > base - 12 && !allowed(lo, bits)) --lo;
         while (hi < base + 13 && !allowed(hi, bits)) ++hi;
-        const float halfGap = 0.5f * (float)(hi - lo);
-        offness = mpc::clamp(std::fabs(p - (float)curNote_) / halfGap, 0.0f, 1.0f);
+        halfGap = 0.5f * (float)(hi - lo);
         return curNote_;
     }
 
@@ -525,50 +643,125 @@ private:
             const float v = lpBuf_[(size_t)(k & mask_)];
             if (v > bv) { bv = v; best = k; }
         }
+        // Parabolic interpolation for a sub-sample peak position.
+        if (best > a && best < b)
+        {
+            const float ym = lpBuf_[(size_t)((best - 1) & mask_)];
+            const float yp = lpBuf_[(size_t)((best + 1) & mask_)];
+            const float den = ym - 2.0f * bv + yp;
+            if (den < -1.0e-12f) return (double)best + (double)mpc::clamp(0.5f * (ym - yp) / den, -0.5f, 0.5f);
+        }
         return (double)best;
     }
 
-    // ---- one PSOLA grain ----------------------------------------------------
-    // Output grain centred at n (output time), half-length L samples. It reads the
-    // input around the analysis mark nearest-at-or-before (n - latency), at rate f
-    // (formant ratio). Reads reach at most mark + L*f <= mark + period.
-    void placeGrain(double n, float tin, float f, float L, float g)
+    // ---- grain scheduling ----------------------------------------------------
+    // Each output grain at time n is cut from the input around mark m. The wet
+    // delay is delta = n - m. After a grain, the next one uses either the same
+    // mark again (repeat: pitch up), the next mark, or the one after (skip:
+    // pitch down), and is placed at n + (input mark spacing) / ratio. When the
+    // next mark keeps delta inside its band it is always taken, so at ratio 1
+    // delta never changes: the output is the input with a constant delay (no
+    // repeated or dropped periods, no artefacts on notes that aren't corrected).
+    void anchorCurrent()
     {
-        const double tIn = n - (double)latency_;
-        if (inMark_ > tIn || inMark_ < tIn - 3.0 * (double)tMax_) inMark_ = tIn;
-        while (inMark_ + (double)tin <= tIn)
+        // (Re)anchor if the current mark is unusable (start-up, big jumps).
+        const double D = (double)latency_;
+        const double delta = nCur_ - mCur_;
+        if (!(delta >= D) || delta > D + 3.0 * (double)tMax_)
+            mCur_ = nCur_ - std::round(D + 0.6 * (double)period_);
+        // delta is a whole number of samples, so at ratio 1 every read lands
+        // exactly on an input sample (no interpolation smoothing).
+    }
+
+    void chooseNextMark(float tin, double& nNext, double& mNext)
+    {
+        const double D    = (double)latency_;
+        const double T    = (double)tin;
+        const double avail = (double)t_;                 // newest input sample written
+        double c1 = mCur_ + T;
+        if (voiced_) c1 = snapToPeak(c1, tin, avail);
+        double c2 = c1 + T;
+        if (voiced_) c2 = snapToPeak(c2, tin, avail);
+
+        const double inv = 1.0 / (double)ratio_;
+        const double nR = nCur_ + T * inv;               // repeat current mark
+        const double n1 = nCur_ + (c1 - mCur_) * inv;    // next mark
+        const double n2 = n1;                            // skip a mark: one output period, two input periods
+        const double dR = nR - mCur_, d1 = n1 - c1, d2 = n2 - c2;
+
+        // Delta must stay >= D (reads stay inside the look-ahead). The upper edge
+        // uses the longest period, so a pitch change alone never forces a repeat
+        // or skip.
+        const double lo = D + 0.05 * T, hi = D + 1.2 * (double)tMax_, tgt = D + 0.6 * T;
+        if (d1 >= lo && d1 <= hi) { nNext = n1; mNext = c1; return; }
+
+        double bestErr = 1.0e30; int pick = 0;
+        if (dR >= D && std::fabs(dR - tgt) < bestErr) { bestErr = std::fabs(dR - tgt); pick = 0; }
+        if (d1 >= D && std::fabs(d1 - tgt) < bestErr) { bestErr = std::fabs(d1 - tgt); pick = 1; }
+        if (d2 >= D && std::fabs(d2 - tgt) < bestErr) { bestErr = std::fabs(d2 - tgt); pick = 2; }
+        if (pick == 1)      { nNext = n1; mNext = c1; }
+        else if (pick == 2) { nNext = n2; mNext = c2; }
+        else                { nNext = nR; mNext = mCur_; }
+    }
+
+    // ---- one PSOLA grain ----------------------------------------------------
+    // Output grain centred at n, rising from the previous centre nPrev and
+    // falling to the next centre nNext (Hann halves), read around input mark m at
+    // rate f (formant ratio). The right half is shortened if it would read input
+    // that hasn't arrived yet; the window-sum normalisation covers that case.
+    void placeGrain(double nPrev, double n, double nNext, double m, float f)
+    {
+        const double newest = (double)t_ - 1.0;          // last input sample safe to interpolate
+        double Ll = n - nPrev;
+        double Lr = nNext - n;
+        if (Lr * (double)f > newest - m) Lr = (newest - m) / (double)f;
+        Ll = mpc::clamp(Ll, 1.0, 3.0 * (double)tMax_);
+        if (Lr < 1.0) Lr = 1.0;
+
+        int64_t p0 = (int64_t)std::ceil(n - Ll);
+        if (p0 < t_) p0 = t_;                            // never write into emitted output
+        const int64_t p1 = (int64_t)std::floor(n + Lr);
+        if (p1 < p0) return;
+        const float sL = (float)kHannSize / (float)Ll;
+        const float sR = (float)kHannSize / (float)Lr;
+
+        // All per-sample work in float/int32: the read position advances by f
+        // each output sample, the window position by 1.
+        const int    msk  = (int)mask_;
+        const int    cnt  = (int)(p1 - p0) + 1;
+        float        u    = (float)((double)p0 - n);
+        const double r0   = m + (double)u * (double)f;
+        const double rb   = std::floor(r0);
+        float        fr   = (float)(r0 - rb);
+        int          ri   = (int)((int64_t)rb & mask_);
+        int          o    = (int)(p0 & mask_);
+        const float* inL  = inL_.data();
+        const float* inR  = inR_.data();
+        float*       accL = accL_.data();
+        float*       accR = accR_.data();
+        float*       wsum = wsum_.data();
+
+        for (int k = 0; k < cnt; ++k)
         {
-            double next = inMark_ + (double)tin;
-            if (voiced_) next = snapToPeak(next, tin, tIn);
-            inMark_ = next;
-        }
-        const double m = inMark_;
-
-        int64_t p0 = (int64_t)std::ceil(n - (double)L);
-        const int64_t p1 = (int64_t)std::floor(n + (double)L);
-        if (p0 < t_) p0 = t_;   // never write into already-emitted output
-        const float invL = 1.0f / L;
-        const float hScale = (float)kHannSize * invL;
-
-        for (int64_t p = p0; p <= p1; ++p)
-        {
-            const float u = (float)((double)p - n);
-            float hx = std::fabs(u) * hScale;
-            if (hx >= (float)kHannSize) continue;
-            const int hi = (int)hx;
-            const float hf = hx - (float)hi;
-            const float wv = g * (hann_[hi] + hf * (hann_[hi + 1] - hann_[hi]));
-
-            const double r = m + (double)(u * f);
-            const double rf = std::floor(r);
-            const float fr = (float)(r - rf);
-            const int64_t i0 = (int64_t)rf & mask_;
-            const int64_t i1 = (i0 + 1) & mask_;
-            const float sl = inL_[(size_t)i0] + fr * (inL_[(size_t)i1] - inL_[(size_t)i0]);
-            const float sr = inR_[(size_t)i0] + fr * (inR_[(size_t)i1] - inR_[(size_t)i0]);
-            const size_t o = (size_t)(p & mask_);
-            accL_[o] += wv * sl;
-            accR_[o] += wv * sr;
+            const float hx = u < 0.0f ? -u * sL : u * sR;
+            if (hx < (float)kHannSize)
+            {
+                const int   hi = (int)hx;
+                const float hf = hx - (float)hi;
+                const float wv = hann_[hi] + hf * (hann_[hi + 1] - hann_[hi]);
+                const int   r1 = (ri + 1) & msk;
+                const float sl = inL[ri] + fr * (inL[r1] - inL[ri]);
+                const float sr = inR[ri] + fr * (inR[r1] - inR[ri]);
+                accL[o] += wv * sl;
+                accR[o] += wv * sr;
+                wsum[o] += wv;
+            }
+            u += 1.0f;
+            o = (o + 1) & msk;
+            fr += f;
+            const int adv = (int)fr;
+            fr -= (float)adv;
+            ri = (ri + adv) & msk;
         }
     }
 
@@ -581,15 +774,15 @@ private:
     float  tMin_ = 44.1f, tMax_ = 551.25f;
     int    latency_ = 1383;
 
-    std::vector<float> inL_, inR_, accL_, accR_, lpBuf_;
+    std::vector<float> inL_, inR_, accL_, accR_, lpBuf_, wsum_;
     bool voiced_ = false;
     size_t  size_ = 0;
     int64_t mask_ = 0;
     int64_t t_ = 0;
 
     mpc::dsp::Biquad lp1_, lp2_;
-    float detBuf_[kDetBufSize] = {};
-    float scratch_[kDetBufSize] = {};
+    float detBuf_[2 * kDetBufSize] = {};   // mirrored ring
+    double dsum_[kDetBufSize] = {};
     float cmnd_[kDetBufSize] = {};
     int   detPos_ = 0, decCount_ = 0, hopCount_ = 0;
     float sumSq_ = 0.0f;
@@ -597,12 +790,16 @@ private:
     bool  gateOpen_ = false;
     int   hang_ = 0;
     float hist_[3] = {0, 0, 0};
+    bool  haveLast_ = false;      // jump confirmation (see analyze)
+    float lastMidi_ = 0.0f, pendMidi_ = 0.0f;
+    int   pendCount_ = 0;
     int   histN_ = 0;
     int   curNote_ = -1;
 
     float  period_ = 294.0f;      // current input period (samples)
-    double nextOut_ = 0.0;        // next output grain centre
-    double inMark_ = 0.0;         // current input analysis mark
+    double nPrev_ = 0.0;          // previous output grain centre
+    double nCur_ = 0.0;           // next grain to render: output centre ...
+    double mCur_ = 0.0;           // ... and its input mark
     float  corr_ = 0.0f;          // smoothed correction (semitones)
     float  ratio_ = 1.0f;         // pitch ratio from corr_
     float  formantRatio_ = 1.0f;
@@ -615,6 +812,10 @@ private:
     float formantTarget_ = 1.0f;
     float tuneThresh_ = 0.0f;
     bool  tuning_ = false;
+    float tuneAmt_ = 0.0f;        // 0..1 fade of the correction (threshold engage/release)
+    float pCenter_ = 0.0f;        // ~120 ms average pitch of the current note (MIDI)
+    float centerCoef_ = 0.035f;   // per-hop coefficients, set in prepare()
+    float fadeCoef_ = 0.08f;
     float speedCoef_ = 1.0f;
     mpc::dsp::Smoother mix_;
     float dryPow_ = 0.0f, wetPow_ = 0.0f, makeup_ = 1.0f;
