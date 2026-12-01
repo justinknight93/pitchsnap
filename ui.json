@@ -1,0 +1,37 @@
+{
+  "kit": "violet",
+  "qlinkGroups": "rows",
+  "pages": [
+    {
+      "name": "TUNE",
+      "controls": [
+        {
+          "param": "Scale",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Key",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Speed",
+          "widget": "knob"
+        },
+        {
+          "param": "Formant",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Threshold",
+          "widget": "knob"
+        },
+        "empty",
+        "empty",
+        "empty"
+      ]
+    }
+  ]
+}

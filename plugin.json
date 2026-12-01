@@ -1,0 +1,42 @@
+{
+  "name": "Pitch Snap",
+  "manufacturer": "Justin Knight",
+  "version": "1.0.0",
+  "format": "vst2",
+  "kind": "effect",
+  "uid": "JnMY",
+  "numInputs": 2,
+  "numOutputs": 2,
+  "category": "Effect",
+  "shortName": "Pitch Snap",
+  "knobs": [
+    {
+      "parameter": 1,
+      "label": "Scale"
+    },
+    {
+      "parameter": 2,
+      "label": "Key"
+    },
+    {
+      "parameter": 3,
+      "label": "Formant"
+    }
+  ],
+  "shiftKnobs": [
+    {
+      "parameter": 4,
+      "label": "Thresh"
+    },
+    {
+      "parameter": 5,
+      "label": "Speed"
+    }
+  ],
+  "file32": "VST/pitch-snap-arm32.so",
+  "file64": "VST/pitch-snap-arm64.so",
+  "description": "Pitch Snap: real-time auto-tune. Snaps vocals to any key and 18 scales, with independent formant shift, input threshold and retune speed.",
+  "author": "Justin Knight",
+  "url": "",
+  "license": "MIT"
+}
