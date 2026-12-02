@@ -1,7 +1,7 @@
 {
   "name": "Pitch Snap",
   "manufacturer": "Justin Knight",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "format": "vst2",
   "kind": "effect",
   "uid": "JnMY",
@@ -31,6 +31,10 @@
     {
       "parameter": 5,
       "label": "Speed"
+    },
+    {
+      "parameter": 6,
+      "label": "Input"
     }
   ],
   "file32": "VST/pitch-snap-arm32.so",

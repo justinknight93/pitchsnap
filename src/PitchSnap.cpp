@@ -7,7 +7,7 @@
 //
 //   in L/R ──┬───────────────────────────────────────────────► dry (delayed by the
 //            │                                                  same latency as wet)
-//            ├─► mono sum ─► 2× lowpass ─► decimate to ~11 kHz ─► YIN pitch detector
+//            ├─► detector input ─► 100 Hz HP ─► 2× lowpass ─► decimate to ~11 kHz ─► YIN
 //            │                                                     │ (every ~4 ms)
 //            │                       silence floor (-60 dB) ◄──────┤
 //            │                                                     ▼
@@ -42,6 +42,13 @@
 //                                note to the midpoint between it and the next in-key
 //                                note. 0 % tunes everything, 100 % tunes nothing.
 //   5 Speed      0..100 %        retune speed; 100 % = instant (robot) snap
+//   6 Input      Merge/Left/Right/L Mono/R Mono
+//                                Merge, Left, Right: which channel the pitch detector
+//                                listens to (both channels are still retuned). Merge
+//                                uses L+R, but falls back to the louder channel when
+//                                the two cancel (out-of-phase / very wide stereo).
+//                                L Mono, R Mono: use only that channel, for detection
+//                                AND output (both outputs carry it; the other is dropped).
 
 #include "mpc_plugin.h"
 #include "dsp/biquad.h"
@@ -64,6 +71,7 @@ enum ParamIndex
     kFormant,
     kThreshold,
     kSpeed,
+    kInput,
     kNumParams
 };
 
@@ -149,15 +157,16 @@ public:
         addParam(mpc::floatParam ("formant",   "Formant",  -12.0f,  12.0f,   0.0f, "st", 1));
         addParam(mpc::floatParam ("threshold", "Threshold",  0.0f, 100.0f,   0.0f, "%",  0));
         addParam(mpc::floatParam ("speed",     "Speed",     0.0f,   100.0f,  85.0f, "%",  0));
+        addParam(mpc::choiceParam("input",     "Input",     {"Merge", "Left", "Right", "L Mono", "R Mono"}, 0));
 
         // Program 0 is selected by the MPC on load: it must equal the defaults.
-        //                      Mix   Scale Key Formant Thresh Speed
-        addProgram("Default",  {100.f, 0.f, 0.f,  0.0f,   0.f,  85.f});
-        addProgram("Hard Tune",{100.f, 0.f, 0.f,  0.0f,   0.f, 100.f});
-        addProgram("Natural",  {100.f, 0.f, 0.f,  0.0f,  30.f,  45.f});
-        addProgram("C Minor",  {100.f, 2.f, 0.f,  0.0f,   0.f,  95.f});
-        addProgram("Deep",     {100.f, 0.f, 0.f, -5.0f,   0.f,  85.f});
-        addProgram("Bright",   {100.f, 0.f, 0.f,  4.0f,   0.f,  85.f});
+        //                      Mix   Scale Key Formant Thresh Speed Input
+        addProgram("Default",  {100.f, 0.f, 0.f,  0.0f,   0.f,  85.f, 0.f});
+        addProgram("Hard Tune",{100.f, 0.f, 0.f,  0.0f,   0.f, 100.f, 0.f});
+        addProgram("Natural",  {100.f, 0.f, 0.f,  0.0f,  30.f,  45.f, 0.f});
+        addProgram("C Minor",  {100.f, 2.f, 0.f,  0.0f,   0.f,  95.f, 0.f});
+        addProgram("Deep",     {100.f, 0.f, 0.f, -5.0f,   0.f,  85.f, 0.f});
+        addProgram("Bright",   {100.f, 0.f, 0.f,  4.0f,   0.f,  85.f, 0.f});
 
         // Half-Hann lookup: w(x) = 0.5 (1 + cos(pi x)), x in [0, 1].
         for (int i = 0; i <= kHannSize; ++i)
@@ -197,8 +206,17 @@ public:
         const mpc::dsp::BiquadCoeffs lp = mpc::dsp::BiquadCoeffs::lowpass(sr_, 1200.0f, 0.7071f);
         lp1_.setCoeffs(lp);
         lp2_.setCoeffs(lp);
+        // Detector highpass (4th order, 100 Hz): removes mains hum, wind and
+        // handling rumble, which otherwise dominate the pitch detector on phone
+        // and field recordings. The lowest notes are still found from their
+        // harmonics.
+        const mpc::dsp::BiquadCoeffs hp = mpc::dsp::BiquadCoeffs::highpass(sr_, 100.0f, 0.7071f);
+        hp1_.setCoeffs(hp);
+        hp2_.setCoeffs(hp);
 
         mix_.setTime(20.0f, sr_);
+        powCoefDet_ = 1.0f - std::exp(-1.0f / (0.05f * (float)sr_));
+        monoCoef_   = 1.0f - std::exp(-1.0f / (0.02f * (float)sr_));
         powCoef_  = 1.0f - std::exp(-1.0f / (0.05f * (float)sr_));   // 50 ms power followers
         gainCoef_ = 1.0f - std::exp(-1.0f / (0.06f * (float)sr_));   // 60 ms makeup glide
 
@@ -217,11 +235,12 @@ public:
         voiced_ = false;
         std::memset(detBuf_, 0, sizeof(detBuf_));
         for (double& d : dsum_) d = 0.0;
-        lp1_.reset(); lp2_.reset();
+        lp1_.reset(); lp2_.reset(); hp1_.reset(); hp2_.reset();
 
         t_ = 0;
         detPos_ = 0; decCount_ = 0; hopCount_ = 0;
         sumSq_ = 0.0f; levelCount_ = 0;
+        pL_ = pR_ = pMid_ = 0.0f; mergeFallback_ = false; useRight_ = false;
         gateOpen_ = false; hang_ = 0; tuning_ = false; haveLast_ = false; pendCount_ = 0; tuneAmt_ = 0.0f; pCenter_ = 0.0f;
         period_ = (float)sr_ / 150.0f;
         nPrev_ = 0.0;
@@ -235,6 +254,7 @@ public:
         readParams();
         formantRatio_ = formantTarget_;
         mix_.snap(mixTarget_);
+        monoL_ = monoLTarget_; monoR_ = monoRTarget_;
     }
 
     void process(mpc::ProcessContext& ctx) override
@@ -257,15 +277,36 @@ public:
                 xl = ctx.inputs[0] ? ctx.inputs[0][i] : 0.0f;
                 xr = (ctx.numInputs > 1 && ctx.inputs[1]) ? ctx.inputs[1][i] : xl;
             }
+            // L Mono / R Mono: replace the other channel with the chosen one
+            // (crossfaded over ~20 ms when the mode changes, so it doesn't click).
+            monoL_ += monoCoef_ * (monoLTarget_ - monoL_);
+            monoR_ += monoCoef_ * (monoRTarget_ - monoR_);
+            if (monoL_ > 1.0e-6f || monoR_ > 1.0e-6f)
+            {
+                const float l = xl, r = xr;
+                xl = l + monoR_ * (r - l);   // R Mono: left becomes right
+                xr = r + monoL_ * (l - r);   // L Mono: right becomes left
+            }
             const int64_t w = t_ & mask_;
             inL_[(size_t)w] = xl;
             inR_[(size_t)w] = xr;
 
             // ---- detector path ------------------------------------------
-            const float mono = 0.5f * (xl + xr);
+            // Detector input: Left, Right, or Merge. Merge is the mid (L+R)/2,
+            // unless the channels largely cancel there (out-of-phase or very wide
+            // stereo), in which case it listens to the louder channel instead.
+            const float mid = 0.5f * (xl + xr);
+            pL_   += powCoefDet_ * (xl * xl - pL_);
+            pR_   += powCoefDet_ * (xr * xr - pR_);
+            pMid_ += powCoefDet_ * (mid * mid - pMid_);
+            float mono;
+            if (inputMode_ == 1 || inputMode_ == 3)      mono = xl;
+            else if (inputMode_ == 2 || inputMode_ == 4) mono = xr;
+            else if (mergeFallback_)  mono = useRight_ ? xr : xl;
+            else                      mono = mid;
             sumSq_ += mono * mono;
             ++levelCount_;
-            const float y = lp2_.process(lp1_.process(mono));
+            const float y = lp2_.process(lp1_.process(hp2_.process(hp1_.process(mono))));
             lpBuf_[(size_t)w] = y;
             if (++decCount_ >= decim_)
             {
@@ -340,7 +381,7 @@ private:
         info.name         = "Pitch Snap";
         info.vendor       = "Justin Knight";   // must match plugin.json "manufacturer"
         info.uniqueId     = MPC_FOURCC(kUid[0], kUid[1], kUid[2], kUid[3]);   // must match plugin.json "uid"
-        info.version      = 1100;           // 1.1.0.0 (keep in step with plugin.json "version")
+        info.version      = 1200;           // 1.2.0.0 (keep in step with plugin.json "version")
         info.isInstrument = false;
         info.numInputs    = 2;
         info.numOutputs   = 2;
@@ -363,6 +404,9 @@ private:
         mixTarget_ = get(kMix) * 0.01f;
         scale_     = mpc::clamp(getInt(kScale), 0, kNumScales - 1);
         key_       = mpc::clamp(getInt(kKey), 0, 11);
+        inputMode_ = mpc::clamp(getInt(kInput), 0, 4);
+        monoLTarget_ = inputMode_ == 3 ? 1.0f : 0.0f;
+        monoRTarget_ = inputMode_ == 4 ? 1.0f : 0.0f;
 #if defined(PITCHSNAP_NO_FORMANT) && PITCHSNAP_NO_FORMANT
         // Debug build: formant shifting disabled (grains are never resampled).
         formantTarget_ = 1.0f;
@@ -441,7 +485,17 @@ private:
             best = pick;
         }
 
-        // Level gate (with 3 dB hysteresis) from the full-rate mono signal.
+        // Merge mode: detect cancellation in the mid signal (with hysteresis) and
+        // pick the louder channel to listen to while it lasts.
+        {
+            const float loud = std::fmax(pL_, pR_);
+            if (mergeFallback_) { if (pMid_ > 0.35f * loud) mergeFallback_ = false; }
+            else                { if (loud > 1.0e-9f && pMid_ < 0.2f * loud) mergeFallback_ = true; }
+            if (useRight_) { if (pL_ > 1.5f * pR_) useRight_ = false; }
+            else           { if (pR_ > 1.5f * pL_) useRight_ = true; }
+        }
+
+        // Level gate (with 3 dB hysteresis) from the full-rate detector signal.
         const float meanSq = levelCount_ > 0 ? sumSq_ / (float)levelCount_ : 0.0f;
         sumSq_ = 0.0f; levelCount_ = 0;
         const float levelDb = 10.0f * std::log10(meanSq + 1.0e-12f);
@@ -780,7 +834,7 @@ private:
     int64_t mask_ = 0;
     int64_t t_ = 0;
 
-    mpc::dsp::Biquad lp1_, lp2_;
+    mpc::dsp::Biquad lp1_, lp2_, hp1_, hp2_;
     float detBuf_[2 * kDetBufSize] = {};   // mirrored ring
     double dsum_[kDetBufSize] = {};
     float cmnd_[kDetBufSize] = {};
@@ -812,6 +866,12 @@ private:
     float formantTarget_ = 1.0f;
     float tuneThresh_ = 0.0f;
     bool  tuning_ = false;
+    int   inputMode_ = 0;         // 0 Merge, 1 Left, 2 Right, 3 L Mono, 4 R Mono
+    float monoL_ = 0.0f, monoR_ = 0.0f, monoLTarget_ = 0.0f, monoRTarget_ = 0.0f;
+    float monoCoef_ = 0.001f;
+    float pL_ = 0.0f, pR_ = 0.0f, pMid_ = 0.0f;   // ~50 ms channel powers (Merge)
+    float powCoefDet_ = 0.0005f;
+    bool  mergeFallback_ = false, useRight_ = false;
     float tuneAmt_ = 0.0f;        // 0..1 fade of the correction (threshold engage/release)
     float pCenter_ = 0.0f;        // ~120 ms average pitch of the current note (MIDI)
     float centerCoef_ = 0.035f;   // per-hop coefficients, set in prepare()

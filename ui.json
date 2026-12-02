@@ -28,7 +28,11 @@
           "param": "Threshold",
           "widget": "knob"
         },
-        "empty",
+        {
+          "param": "Input",
+          "widget": "knob",
+          "overlay": "menu"
+        },
         "empty",
         "empty"
       ]
